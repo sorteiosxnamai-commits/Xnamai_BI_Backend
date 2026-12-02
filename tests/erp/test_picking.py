@@ -1,5 +1,6 @@
 """Quadro de atendimento e separação: tempo, quantidade e falta confirmada."""
 
+from base64 import b64encode
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -7,6 +8,49 @@ from sqlalchemy import select
 
 from app.erp.models import ErpCustomer, ErpSalesOrder, ErpSalesOrderItem
 from tests.erp.helpers import bearer, client
+
+
+def test_dispatch_tracking_estimates_and_delivery(erp_cfg, erp_session_factory):
+    erp_cfg()
+    _seed(erp_session_factory)
+    c = client()
+    headers = bearer()
+    base = "/api/v1/erp"
+    created = c.post(f"{base}/attendances", json={"orderNumbers": ["100"]}, headers=headers)
+    assert created.status_code == 201, created.text
+    path = f"{base}/attendances/{created.json()['protocol']}"
+    estimates = c.put(f"{path}/estimates", json={"boxes": 2, "minutes": 15}, headers=headers)
+    assert estimates.status_code == 200, estimates.text
+    assert c.get(path, headers=headers).json()["estimatedMinutes"] == 15
+
+    assert c.post(f"{path}/tracking").status_code == 401
+    issued = c.post(f"{path}/tracking", headers=headers)
+    assert issued.status_code == 200, issued.text
+    token = issued.json()["token"]
+    assert c.post(f"{path}/tracking", headers=headers).json()["token"] == token
+    assert c.get(f"{base}/tracking/{created.json()['protocol']}").status_code == 404
+    assert c.get(f"{base}/tracking/{token}").json() == {"stage": "open", "orderNumbers": ["100"]}
+    assert c.post(f"{path}/picking/start", headers=headers).status_code == 200
+    assert c.get(f"{base}/tracking/{token}").json() == {"stage": "picking", "orderNumbers": ["100"]}
+
+    proof = b"%PDF-1.7\n"
+    delivery = {
+        "latitude": -23.55052,
+        "longitude": -46.633308,
+        "capturedAt": "2026-12-02T15:00:00-03:00",
+        "fileBase64": b64encode(proof).decode(),
+    }
+    assert c.post(f"{path}/delivery", json={**delivery, "fileBase64": "abcd"}, headers=headers).status_code == 422
+    assert c.get(f"{path}/delivery/file", headers=headers).status_code == 404
+    recorded = c.post(f"{path}/delivery", json=delivery, headers=headers)
+    assert recorded.status_code == 201, recorded.text
+    assert recorded.json()["delivery"]["latitude"] == delivery["latitude"]
+    assert c.get(f"{base}/tracking/{token}").json() == {"stage": "delivered", "orderNumbers": ["100"]}
+    assert c.post(f"{path}/delivery", json=delivery, headers=headers).status_code == 409
+    assert c.get(f"{path}/delivery/file").status_code == 401
+    download = c.get(f"{path}/delivery/file", headers=headers)
+    assert download.headers["content-type"] == "application/pdf"
+    assert download.content == proof
 
 
 def _seed(factory):

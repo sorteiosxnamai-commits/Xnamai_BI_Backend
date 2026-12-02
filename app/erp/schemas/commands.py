@@ -4,7 +4,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
 DOCUMENT_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789./- ")
 
@@ -417,6 +417,18 @@ class SetPasswordInput(Strict):
     """Sem `temporaryPassword`, o servidor gera uma senha temporária."""
 
     temporaryPassword: str | None = Field(default=None, max_length=200)
+
+
+class AttendanceEstimates(Strict):
+    boxes: int | None = Field(ge=1, le=100000)
+    minutes: int | None = Field(ge=1, le=100000)
+
+
+class DeliveryProofInput(Strict):
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    capturedAt: AwareDatetime
+    fileBase64: str = Field(min_length=4, max_length=6990508)
 
 
 class AttendanceCreate(Strict):

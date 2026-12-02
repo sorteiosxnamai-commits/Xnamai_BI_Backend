@@ -5,8 +5,11 @@ o tempo aqui. O status de atendimento do pedido espelhado muda junto; a
 publicação desse status ao Mercos ainda não existe.
 """
 
+from base64 import b64decode
+from binascii import Error as Base64Error
 from datetime import datetime, timezone
 from decimal import Decimal
+from secrets import token_urlsafe
 from uuid import uuid4
 
 from sqlalchemy import func, or_, select
@@ -23,7 +26,9 @@ from app.erp.models.picking import (
     ErpPickingLine,
     ErpPickingSession,
 )
-from app.erp.schemas.commands import AttendanceCreate, KanbanColumnInput, PickLineInput, StageMarkInput
+from app.erp.schemas.commands import (
+    AttendanceCreate, AttendanceEstimates, DeliveryProofInput, KanbanColumnInput, PickLineInput, StageMarkInput,
+)
 
 MARKS = ("nf", "sep", "conf", "prep", "ship", "delivered")
 MARK_ATTR = {
@@ -349,6 +354,14 @@ def _body(db: Session, connection_id: str, row: ErpAttendance, *, detail: bool) 
         payload["progress"] = _progress(line_models)
         payload["summary"] = _summary(line_models, orders)
         payload["mercosNote"] = MERCOS_NOTE
+        payload["estimatedBoxes"] = row.estimated_boxes
+        payload["estimatedMinutes"] = row.estimated_minutes
+        payload["delivery"] = {
+            "latitude": float(row.delivery_latitude),
+            "longitude": float(row.delivery_longitude),
+            "capturedAt": iso(row.delivery_captured_at),
+            "recordedAt": iso(row.delivery_recorded_at),
+        } if row.delivery_recorded_at is not None else None
     return payload
 
 
@@ -444,6 +457,8 @@ def create_attendance(
 
 def _link_order(db: Session, connection_id: str, row: ErpAttendance, number: str) -> None:
     order = _find_order(db, connection_id, number)
+    if row.customer_external_id and order.customer_external_id and row.customer_external_id != order.customer_external_id:
+        raise http_error(409, "attendance_customer_mismatch", "O pedido pertence a outro cliente")
     if db.scalar(select(ErpAttendanceOrder).where(
         ErpAttendanceOrder.attendance_id == row.id,
         ErpAttendanceOrder.order_external_id == order.external_id,
@@ -464,11 +479,17 @@ def _link_order(db: Session, connection_id: str, row: ErpAttendance, number: str
 
 
 def add_order(db: Session, user: ErpUser, connection_id: str, protocol: str, number: str) -> dict:
-    row = _get(db, connection_id, protocol)
-    _link_order(db, connection_id, row, number)
+    row = _locked_attendance(db, connection_id, protocol)
     session = _session(db, row.id)
+    if row.delivered_mark == "ok" or (session and session.status not in ("open", "picking")):
+        raise http_error(409, "attendance_already_processed", "Retorne o atendimento à separação para incluir pedidos")
+    _link_order(db, connection_id, row, number)
     if session is not None:
-        _sync_lines(db, connection_id, row, session)
+        _touch_sep(row, _sync_lines(db, connection_id, row, session))
+        if session.status == "picking":
+            _set_fulfillment(db, connection_id, row, "picking")
+        _event(db, session, user, "order", f"Pedido #{number} incluído")
+    row.updated_at = utcnow()
     audit(
         db, operator=user.username, action="attendance.order", connection_id=connection_id,
         resource="attendances", resource_id=row.protocol, result="ok", detail={"order": number},
@@ -480,8 +501,102 @@ def get_attendance(db: Session, connection_id: str, protocol: str) -> dict:
     return _body(db, connection_id, _get(db, connection_id, protocol), detail=True)
 
 
-def start_picking(db: Session, user: ErpUser, connection_id: str, protocol: str) -> dict:
+def _locked_attendance(db: Session, connection_id: str, protocol: str) -> ErpAttendance:
     row = _get(db, connection_id, protocol)
+    return db.scalars(
+        select(ErpAttendance).where(ErpAttendance.id == row.id)
+        .with_for_update().execution_options(populate_existing=True)
+    ).one()
+
+
+def create_tracking_link(db: Session, connection_id: str, protocol: str) -> str:
+    row = _locked_attendance(db, connection_id, protocol)
+    if row.tracking_token is None:
+        row.tracking_token = token_urlsafe(32)
+    return row.tracking_token
+
+
+def get_public_tracking(db: Session, connection_id: str, token: str) -> dict:
+    row = db.scalar(select(ErpAttendance).where(
+        ErpAttendance.connection_id == connection_id, ErpAttendance.tracking_token == token,
+    ))
+    if row is None:
+        raise http_error(404, "tracking_not_found", "Acompanhamento não encontrado")
+    session = _session(db, row.id)
+    if row.delivered_mark == "ok":
+        stage = "delivered"
+    elif row.ship_mark == "ok":
+        stage = "ship"
+    elif row.prep_mark == "ok" or row.conf_mark == "ok":
+        stage = "prep"
+    else:
+        stage = session.status if session and session.status in ("picking", "conferring") else "open"
+    links = _orders_of(db, row.id)
+    orders = _sales(db, connection_id, [link.order_external_id for link in links])
+    numbers = [
+        orders[link.order_external_id].number
+        for link in links
+        if link.order_external_id in orders
+        and row.customer_external_id is not None
+        and orders[link.order_external_id].customer_external_id == row.customer_external_id
+        and orders[link.order_external_id].number
+    ]
+    return {"stage": stage, "orderNumbers": numbers}
+
+
+def save_estimates(db: Session, user: ErpUser, connection_id: str, protocol: str, body: AttendanceEstimates) -> dict:
+    row = _locked_attendance(db, connection_id, protocol)
+    row.estimated_boxes = body.boxes
+    row.estimated_minutes = body.minutes
+    _event(db, _ensure_session(db, row.id), user, "estimates", f"Caixas: {body.boxes or '—'} · Minutos: {body.minutes or '—'}")
+    return _body(db, connection_id, row, detail=True)
+
+
+def record_delivery(db: Session, user: ErpUser, connection_id: str, protocol: str, body: DeliveryProofInput) -> dict:
+    row = _locked_attendance(db, connection_id, protocol)
+    if row.delivery_recorded_at is not None:
+        raise http_error(409, "delivery_already_recorded", "O comprovante deste atendimento já foi registrado")
+    try:
+        photo = b64decode(body.fileBase64, validate=True)
+    except (Base64Error, ValueError):
+        raise http_error(422, "invalid_delivery_file", "Arquivo de entrega inválido") from None
+    if not photo or len(photo) > 5 * 1024 * 1024:
+        raise http_error(422, "invalid_delivery_file", "Envie um comprovante de até 5 MB")
+    if photo.startswith(b"\xff\xd8\xff"):
+        media_type = "image/jpeg"
+    elif photo.startswith(b"\x89PNG\r\n\x1a\n"):
+        media_type = "image/png"
+    elif photo.startswith(b"%PDF-"):
+        media_type = "application/pdf"
+    else:
+        raise http_error(422, "invalid_delivery_file", "Envie um arquivo JPG, PNG ou PDF")
+    row.delivery_file = photo
+    row.delivery_media_type = media_type
+    row.delivery_latitude = Decimal(str(body.latitude))
+    row.delivery_longitude = Decimal(str(body.longitude))
+    row.delivery_captured_at = body.capturedAt
+    row.delivery_recorded_at = utcnow()
+    row.delivered_mark = "ok"
+    session = _ensure_session(db, row.id)
+    _pause(session)
+    session.status = "done"
+    session.finished_at = session.finished_at or utcnow()
+    _set_fulfillment(db, connection_id, row, "done")
+    _event(db, session, user, "delivery", "Comprovante de entrega registrado")
+    return _body(db, connection_id, row, detail=True)
+
+
+def get_delivery_file(db: Session, connection_id: str, protocol: str) -> tuple[bytes, str]:
+    row = _get(db, connection_id, protocol)
+    if row.delivery_file is None or row.delivery_media_type is None:
+        raise http_error(404, "delivery_file_not_found", "Comprovante não encontrado")
+    return row.delivery_file, row.delivery_media_type
+
+
+def start_picking(db: Session, user: ErpUser, connection_id: str, protocol: str) -> dict:
+    row = _locked_attendance(db, connection_id, protocol)
+    if row.delivery_recorded_at is not None:
+        raise http_error(409, "delivery_already_recorded", "A entrega deste atendimento já foi registrada")
     if not _orders_of(db, row.id):
         raise http_error(422, "attendance_empty", "Inclua ao menos um pedido antes de separar")
     session = _ensure_session(db, row.id)
@@ -507,7 +622,9 @@ def start_picking(db: Session, user: ErpUser, connection_id: str, protocol: str)
 
 
 def finish_picking(db: Session, user: ErpUser, connection_id: str, protocol: str) -> dict:
-    row = _get(db, connection_id, protocol)
+    row = _locked_attendance(db, connection_id, protocol)
+    if row.delivery_recorded_at is not None:
+        raise http_error(409, "delivery_already_recorded", "A entrega deste atendimento já foi registrada")
     session = _session(db, row.id)
     if session is None or session.status == "open":
         raise http_error(422, "picking_not_started", "Inicie a separação antes de finalizar")
@@ -540,7 +657,7 @@ def finish_picking(db: Session, user: ErpUser, connection_id: str, protocol: str
 def scan_line(
     db: Session, user: ErpUser, connection_id: str, protocol: str, body: PickLineInput,
 ) -> dict:
-    row = _get(db, connection_id, protocol)
+    row = _locked_attendance(db, connection_id, protocol)
     session = _session(db, row.id)
     if session is None or session.status not in ("picking", "conferring"):
         raise http_error(422, "picking_not_started", "Inicie a separação antes de lançar a quantidade")
@@ -607,7 +724,9 @@ def place_column(
     db: Session, user: ErpUser, connection_id: str, protocol: str, body: KanbanColumnInput,
 ) -> dict:
     """Move o atendimento no kanban. A coluna é a etapa atual; as anteriores ficam concluídas."""
-    row = _get(db, connection_id, protocol)
+    row = _locked_attendance(db, connection_id, protocol)
+    if row.delivery_recorded_at is not None and body.column != "delivered":
+        raise http_error(409, "delivery_already_recorded", "A entrega deste atendimento já foi registrada")
     session = _ensure_session(db, row.id)
     done = set(_COLUMN_DONE[body.column])
     for mark, attr in MARK_ATTR.items():
@@ -638,7 +757,9 @@ def place_column(
 def set_mark(
     db: Session, user: ErpUser, connection_id: str, protocol: str, body: StageMarkInput,
 ) -> dict:
-    row = _get(db, connection_id, protocol)
+    row = _locked_attendance(db, connection_id, protocol)
+    if row.delivery_recorded_at is not None and body.stage == "delivered" and body.mark != "ok":
+        raise http_error(409, "delivery_already_recorded", "A entrega deste atendimento já foi registrada")
     setattr(row, MARK_ATTR[body.stage], body.mark)
     row.updated_at = utcnow()
     session = _ensure_session(db, row.id)

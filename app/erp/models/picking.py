@@ -7,7 +7,7 @@ inventa um status comercial.
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import Boolean, DateTime, Index, Integer, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, Index, Integer, LargeBinary, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.erp.common import utcnow
@@ -34,6 +34,15 @@ class ErpAttendance(ErpBase):
     prep_mark: Mapped[str] = mapped_column(String(12), default="pending")
     ship_mark: Mapped[str] = mapped_column(String(12), default="pending")
     delivered_mark: Mapped[str] = mapped_column(String(12), default="pending")
+    tracking_token: Mapped[str | None] = mapped_column(String(64), unique=True, index=True)
+    estimated_boxes: Mapped[int | None] = mapped_column(Integer)
+    estimated_minutes: Mapped[int | None] = mapped_column(Integer)
+    delivery_latitude: Mapped[Decimal | None] = mapped_column(Numeric(9, 6))
+    delivery_longitude: Mapped[Decimal | None] = mapped_column(Numeric(9, 6))
+    delivery_captured_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    delivery_recorded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    delivery_file: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)
+    delivery_media_type: Mapped[str | None] = mapped_column(String(20))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
