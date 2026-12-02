@@ -23,7 +23,7 @@ from app.erp.models.picking import (
     ErpPickingLine,
     ErpPickingSession,
 )
-from app.erp.schemas.commands import AttendanceCreate, PickLineInput, StageMarkInput
+from app.erp.schemas.commands import AttendanceCreate, KanbanColumnInput, PickLineInput, StageMarkInput
 
 MARKS = ("nf", "sep", "conf", "prep", "ship", "delivered")
 MARK_ATTR = {
@@ -574,6 +574,64 @@ def scan_line(
         _event(db, session, user, "scan", f"{line.name or line.code or 'item'} · {body.location} · {quantity(body.quantity)}")
     _touch_sep(row, lines)
     db.add(line)
+    return _body(db, connection_id, row, detail=True)
+
+
+_COLUMN_DONE = {
+    "open": (),
+    "picking": (),
+    "conferring": ("sep",),
+    "prep": ("sep", "conf", "prep"),
+    "ship": ("sep", "conf", "prep", "ship"),
+    "delivered": ("sep", "conf", "prep", "ship", "delivered"),
+}
+_COLUMN_STATUS = {
+    "open": "open",
+    "picking": "picking",
+    "conferring": "conferring",
+    "prep": "conferring",
+    "ship": "conferring",
+    "delivered": "done",
+}
+_COLUMN_FULFILLMENT = {
+    "open": "not_started",
+    "picking": "picking",
+    "conferring": "conferring",
+    "prep": "conferring",
+    "ship": "conferring",
+    "delivered": "done",
+}
+
+
+def place_column(
+    db: Session, user: ErpUser, connection_id: str, protocol: str, body: KanbanColumnInput,
+) -> dict:
+    """Move o atendimento no kanban. A coluna é a etapa atual; as anteriores ficam concluídas."""
+    row = _get(db, connection_id, protocol)
+    session = _ensure_session(db, row.id)
+    done = set(_COLUMN_DONE[body.column])
+    for mark, attr in MARK_ATTR.items():
+        if mark == "nf":
+            continue
+        setattr(row, attr, "ok" if mark in done else "pending")
+    if body.column == "picking":
+        if session.running_since is None:
+            session.running_since = utcnow()
+        if session.started_at is None:
+            session.started_at = utcnow()
+        session.finished_at = None
+    else:
+        _pause(session)
+        if body.column == "delivered":
+            session.finished_at = session.finished_at or utcnow()
+    session.status = _COLUMN_STATUS[body.column]
+    row.updated_at = utcnow()
+    _set_fulfillment(db, connection_id, row, _COLUMN_FULFILLMENT[body.column])
+    _event(db, session, user, "kanban", body.column)
+    audit(
+        db, operator=user.username, action="attendance.kanban", connection_id=connection_id,
+        resource="attendances", resource_id=row.protocol, result="ok", detail={"column": body.column},
+    )
     return _body(db, connection_id, row, detail=True)
 
 

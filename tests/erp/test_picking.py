@@ -119,3 +119,36 @@ def test_picking_board_scan_shortage_and_finish(erp_cfg, erp_session_factory):
     with erp_session_factory() as db:
         order = db.scalar(select(ErpSalesOrder).where(ErpSalesOrder.external_id == "10"))
         assert order.fulfillment_status == "conferring"
+
+
+def test_kanban_move_sets_the_current_column(erp_cfg, erp_session_factory):
+    erp_cfg()
+    _seed(erp_session_factory)
+    c = client()
+    created = c.post(
+        "/api/v1/erp/attendances",
+        json={"customerCode": "c1", "digisacProtocol": "digi-k", "orderNumbers": ["100"]},
+        headers=bearer(),
+    )
+    assert created.status_code == 201, created.text
+    protocol = created.json()["protocol"]
+
+    prep = c.post(f"/api/v1/erp/attendances/{protocol}/column", json={"column": "prep"}, headers=bearer())
+    assert prep.status_code == 200, prep.text
+    assert prep.json()["status"] == "conferring"
+    assert prep.json()["marks"]["prep"] == "ok"
+    assert prep.json()["marks"]["ship"] == "pending"
+    assert prep.json()["running"] is False
+
+    delivered = c.post(
+        f"/api/v1/erp/attendances/{protocol}/column", json={"column": "delivered"}, headers=bearer(),
+    )
+    assert delivered.status_code == 200, delivered.text
+    assert delivered.json()["status"] == "done"
+    assert delivered.json()["marks"]["delivered"] == "ok"
+
+    reopened = c.post(f"/api/v1/erp/attendances/{protocol}/column", json={"column": "open"}, headers=bearer())
+    assert reopened.status_code == 200, reopened.text
+    assert reopened.json()["status"] == "open"
+    assert reopened.json()["marks"]["prep"] == "pending"
+    assert reopened.json()["marks"]["delivered"] == "pending"

@@ -473,3 +473,7 @@ class PickLineInput(Strict):
 class StageMarkInput(Strict):
     stage: Literal["nf", "sep", "conf", "prep", "ship", "delivered"]
     mark: Literal["pending", "ok", "error"]
+
+
+class KanbanColumnInput(Strict):
+    column: Literal["open", "picking", "conferring", "prep", "ship", "delivered"]

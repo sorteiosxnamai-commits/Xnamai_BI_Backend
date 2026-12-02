@@ -10,6 +10,7 @@ from app.erp.db import erp_db
 from app.erp.schemas.commands import (
     AttendanceCreate,
     AttendanceOrderInput,
+    KanbanColumnInput,
     PickLineInput,
     StageMarkInput,
 )
@@ -100,6 +101,18 @@ def scan_line(
     db: Session = Depends(erp_db),
 ):
     result = picking.scan_line(db, user, cid(), protocol, body)
+    db.commit()
+    return result
+
+
+@router.post("/attendances/{protocol}/column", summary="Move o atendimento para uma coluna do kanban")
+def place_column(
+    protocol: str,
+    body: KanbanColumnInput,
+    user: ErpUser = Depends(can_pick),
+    db: Session = Depends(erp_db),
+):
+    result = picking.place_column(db, user, cid(), protocol, body)
     db.commit()
     return result
 
