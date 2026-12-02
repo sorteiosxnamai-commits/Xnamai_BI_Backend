@@ -417,3 +417,59 @@ class SetPasswordInput(Strict):
     """Sem `temporaryPassword`, o servidor gera uma senha temporária."""
 
     temporaryPassword: str | None = Field(default=None, max_length=200)
+
+
+class AttendanceCreate(Strict):
+    customerCode: str | None = Field(default=None, max_length=80)
+    customerId: str | None = Field(default=None, max_length=200)
+    digisacProtocol: str | None = Field(default=None, max_length=40)
+    orderNumbers: list[str] = Field(default_factory=list, max_length=20)
+
+    @field_validator("customerCode", "customerId", "digisacProtocol")
+    @classmethod
+    def strip_attendance(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        return value or None
+
+    @field_validator("orderNumbers")
+    @classmethod
+    def clean_orders(cls, values: list[str]) -> list[str]:
+        cleaned = []
+        for item in values:
+            text = item.strip()
+            if text and text not in cleaned:
+                cleaned.append(text)
+        return cleaned
+
+
+class AttendanceOrderInput(Strict):
+    orderNumber: str = Field(min_length=1, max_length=100)
+
+    @field_validator("orderNumber")
+    @classmethod
+    def strip_order(cls, value: str) -> str:
+        return value.strip()
+
+
+class PickLineInput(Strict):
+    orderId: str = Field(min_length=1, max_length=200)
+    position: int = Field(ge=0)
+    location: str = Field(min_length=1, max_length=200)
+    quantity: Decimal = Field(ge=0, max_digits=18, decimal_places=4)
+    shortageNote: str | None = Field(default=None, max_length=500)
+    confirmShortage: bool = False
+
+    @field_validator("location", "shortageNote")
+    @classmethod
+    def strip_pick(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        return value or None
+
+
+class StageMarkInput(Strict):
+    stage: Literal["nf", "sep", "conf", "prep", "ship", "delivered"]
+    mark: Literal["pending", "ok", "error"]

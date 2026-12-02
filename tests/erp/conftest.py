@@ -33,6 +33,7 @@ SETTINGS_CONSUMERS = (
     "app.erp.routers.integration",
     "app.erp.routers.purchasing",
     "app.erp.routers.inventory",
+    "app.erp.routers.picking",
     "app.erp.routers.finance",
     "app.erp.routers.admin",
     "app.erp.routers.idem",
