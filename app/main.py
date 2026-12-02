@@ -31,6 +31,7 @@ from app.routers.auth import router as auth_router
 from app.routers.crm import router as crm_router
 from app.routers.exports import router as exports_router
 from app.routers.retail import router as retail_router
+from app.routers.store import router as store_router
 from app.erp.config import erp_settings
 from app.erp.router import router as erp_router
 from app.schemas.data_quality import DataQualityResponse
@@ -171,6 +172,7 @@ auth = current_user
 app.include_router(auth_router)
 app.include_router(crm_router)
 app.include_router(retail_router)
+app.include_router(store_router)
 app.include_router(analytics_router, dependencies=[Depends(current_user)])
 app.include_router(exports_router)
 # ERP: isolado em /api/v1/erp; guard nega por padrão e responde 404 com ERP desligado
