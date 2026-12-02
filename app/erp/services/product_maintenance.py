@@ -9,7 +9,7 @@ mesma carga quando o produto já tem ID numérico.
 from decimal import Decimal
 from uuid import uuid4
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.erp import capabilities
@@ -19,7 +19,7 @@ from app.erp.common import http_error, iso, money, quantity, utcnow
 from app.erp.models.commercial import ErpProduct, ErpProductVariant, ErpSalesOrder, ErpSalesOrderItem
 from app.erp.models.local import ErpInventoryMovement
 from app.erp.outbox import enqueue_product
-from app.erp.schemas.commands import ProductCreate, ProductPatch
+from app.erp.schemas.commands import ProductCreate, ProductPatch, ReceiptLine
 from app.erp.serializers import marked_for_mercos
 
 _ATTRS = {
@@ -332,3 +332,251 @@ def publish_product(
             )
             stock_note = "queued"
     return op, created, stock_note
+
+
+def find_by_code(db: Session, connection_id: str, code: str) -> ErpProduct | None:
+    text = code.strip()
+    if not text:
+        return None
+    return db.scalar(
+        select(ErpProduct)
+        .where(
+            ErpProduct.connection_id == connection_id,
+            ErpProduct.source_deleted.is_(False),
+            func.lower(ErpProduct.code) == text.casefold(),
+        )
+        .order_by(ErpProduct.id)
+        .limit(1)
+    )
+
+
+def _by_external_id(db: Session, connection_id: str, external_id: str) -> ErpProduct | None:
+    return db.scalar(
+        select(ErpProduct).where(
+            ErpProduct.connection_id == connection_id,
+            ErpProduct.external_id == external_id,
+        )
+    )
+
+
+def _receipt_note(line: ReceiptLine) -> str | None:
+    parts: list[str] = []
+    if line.supplierName:
+        parts.append(f"Fornecedor: {line.supplierName}")
+    if line.orderNumber:
+        parts.append(f"Pedido: {line.orderNumber}")
+    if not parts:
+        return None
+    return "Recebimento — " + ". ".join(parts) + "."
+
+
+def _merge_note(current: str | None, extra: str | None) -> str | None:
+    if not extra:
+        return current
+    if current and extra in current:
+        return current
+    merged = f"{current}\n{extra}".strip() if current else extra
+    return merged[:4000]
+
+
+def _line_target(
+    db: Session, connection_id: str, line: ReceiptLine, created_codes: set[str],
+) -> tuple[ErpProduct | None, bool, str | None]:
+    """Devolve (produto já gravado, conhecido nesta leva, erro)."""
+    if line.productId:
+        row = _by_external_id(db, connection_id, line.productId)
+        if row is None:
+            return None, False, "Produto da linha não encontrado."
+        if row.source_deleted:
+            return None, False, "Produto excluído não recebe estoque."
+        return row, True, None
+    code_key = (line.code or "").casefold()
+    if code_key and code_key in created_codes:
+        return None, True, None
+    if line.code:
+        row = find_by_code(db, connection_id, line.code)
+        return row, row is not None, None
+    return None, False, None
+
+
+def _line_problem(line: ReceiptLine, known: bool) -> str | None:
+    if known:
+        return None
+    if not line.description:
+        return "Informe a descrição para cadastrar o produto."
+    if line.unitPrice is None:
+        return "Informe o valor unitário para cadastrar o produto."
+    return None
+
+
+def _remember_code(line: ReceiptLine, known: bool, created_codes: set[str]) -> None:
+    if not known and line.code:
+        created_codes.add(line.code.casefold())
+
+
+def _append_variant(
+    db: Session, row: ErpProduct, name: str, quantity: Decimal | None, price: Decimal | None,
+) -> None:
+    existing = db.scalars(
+        select(ErpProductVariant).where(ErpProductVariant.product_id == row.id)
+    ).all()
+    match = next((item for item in existing if (item.name or "").strip().casefold() == name.casefold()), None)
+    if match is not None:
+        if quantity is not None:
+            match.external_stock = (match.external_stock or Decimal("0")) + quantity
+        if price is not None and match.price is None:
+            match.price = price
+        db.add(match)
+        return
+    position = max((item.position for item in existing), default=0) + 1
+    db.add(ErpProductVariant(
+        product_id=row.id,
+        position=position,
+        name=name,
+        external_stock=quantity,
+        price=price,
+    ))
+
+
+def _apply_receipt_fields(row: ErpProduct, line: ReceiptLine) -> None:
+    if line.description:
+        row.name = line.description
+    if line.code:
+        row.code = line.code
+    if line.unit:
+        row.unit = line.unit
+    if line.quantity is not None:
+        row.external_stock = (row.external_stock or Decimal("0")) + line.quantity
+    if line.unitPrice is not None:
+        row.cost_price = line.unitPrice
+        if row.list_price is None:
+            row.list_price = line.unitPrice
+    if line.ncm:
+        row.ncm = line.ncm
+    if line.imageUrl:
+        row.image_url = line.imageUrl
+    if line.grossWeight is not None:
+        row.gross_weight = line.grossWeight
+    if line.width is not None:
+        row.width = line.width
+    if line.height is not None:
+        row.height = line.height
+    if line.length is not None:
+        row.length = line.length
+    if line.supplierId:
+        row.supplier_code = line.supplierId
+    if line.lot:
+        row.lot = line.lot
+    if line.receivedAt is not None:
+        row.received_at = line.receivedAt
+    if line.stockLocation:
+        row.stock_location = line.stockLocation
+    if line.onMercos is True:
+        row.publish_to_mercos = True
+    row.notes = _merge_note(row.notes, _receipt_note(line))
+
+
+def plain_quantity(value: Decimal | None) -> str:
+    if value is None:
+        return "0"
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _receipt_result(index: int, action: str, row: ErpProduct) -> dict:
+    return {
+        "index": index,
+        "action": action,
+        "id": row.external_id,
+        "code": row.code,
+        "name": row.name,
+        "externalStock": plain_quantity(row.external_stock),
+        "stockLocation": row.stock_location,
+        "unit": row.unit,
+    }
+
+
+def receive_lines(
+    db: Session, user: ErpUser, connection_id: str, lines: list[ReceiptLine],
+) -> list[dict]:
+    """Cadastra o produto ou soma a quantidade no saldo já existente.
+
+    A planilha inteira é recusada se alguma linha nova estiver sem descrição
+    ou sem valor unitário. Nada é gravado nesse caso.
+    """
+    problems: list[dict] = []
+    created_codes: set[str] = set()
+    for index, line in enumerate(lines):
+        _row, known, error = _line_target(db, connection_id, line, created_codes)
+        if error:
+            problems.append({"index": index, "message": error})
+            continue
+        problem = _line_problem(line, known)
+        if problem:
+            problems.append({"index": index, "message": problem})
+            continue
+        _remember_code(line, known, created_codes)
+    if problems:
+        raise http_error(422, "receipt_invalid", "Há linhas para corrigir.", errors=problems)
+
+    results: list[dict] = []
+    for index, line in enumerate(lines):
+        existing = None
+        if line.productId:
+            existing = _by_external_id(db, connection_id, line.productId)
+        elif line.code:
+            existing = find_by_code(db, connection_id, line.code)
+        if existing is None:
+            note = _receipt_note(line)
+            payload: dict = {
+                "name": line.description,
+                "listPrice": line.unitPrice,
+                "active": True,
+            }
+            optional = {
+                "code": line.code,
+                "unit": line.unit,
+                "externalStock": line.quantity,
+                "ncm": line.ncm,
+                "imageUrl": line.imageUrl,
+                "grossWeight": line.grossWeight,
+                "width": line.width,
+                "height": line.height,
+                "length": line.length,
+                "supplierCode": line.supplierId,
+                "lot": line.lot,
+                "receivedAt": line.receivedAt,
+                "stockLocation": line.stockLocation,
+                "cost": line.unitPrice,
+                "notes": note,
+                "onMercos": True if line.onMercos else None,
+            }
+            for key, value in optional.items():
+                if value is not None:
+                    payload[key] = value
+            if line.variation:
+                payload["variants"] = [{
+                    "name": line.variation,
+                    "externalStock": line.quantity,
+                    "price": line.unitPrice,
+                }]
+            row = create_product(db, user, connection_id, ProductCreate(**payload))
+            action = "created"
+        else:
+            _apply_receipt_fields(existing, line)
+            if line.variation:
+                _append_variant(db, existing, line.variation, line.quantity, line.unitPrice)
+            _touch(existing)
+            db.add(existing)
+            db.flush()
+            audit(
+                db, operator=user.username, action="product.receive", connection_id=connection_id,
+                resource="products", resource_id=existing.external_id, result="ok",
+                detail={"quantity": str(line.quantity) if line.quantity is not None else None},
+            )
+            row = existing
+            action = "updated"
+        results.append(_receipt_result(index, action, row))
+    return results

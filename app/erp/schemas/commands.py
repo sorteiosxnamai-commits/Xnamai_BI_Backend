@@ -131,6 +131,51 @@ class ProductPatch(ProductFields):
     expectedVersion: int = Field(ge=1)
 
 
+class ReceiptLine(Strict):
+    """Uma linha da planilha genérica de recebimento."""
+
+    productId: str | None = Field(default=None, max_length=200)
+    supplierId: str | None = Field(default=None, max_length=80)
+    supplierName: str | None = Field(default=None, max_length=300)
+    orderNumber: str | None = Field(default=None, max_length=80)
+    receivedAt: date | None = None
+    lot: str | None = Field(default=None, max_length=80)
+    code: str | None = Field(default=None, max_length=100)
+    description: str | None = Field(default=None, max_length=400)
+    variation: str | None = Field(default=None, max_length=400)
+    quantity: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=4)
+    unitPrice: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=2)
+    unit: str | None = Field(default=None, max_length=30)
+    stockLocation: str | None = Field(default=None, max_length=200)
+    grossWeight: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=4)
+    height: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=4)
+    length: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=4)
+    width: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=4)
+    ncm: str | None = Field(default=None, max_length=20)
+    imageUrl: str | None = Field(default=None, max_length=1000)
+    onMercos: bool | None = None
+
+    @field_validator(
+        "productId", "supplierId", "supplierName", "orderNumber", "lot", "code",
+        "description", "variation", "unit", "stockLocation", "ncm", "imageUrl",
+    )
+    @classmethod
+    def strip_receipt(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        return value or None
+
+    @field_validator("imageUrl")
+    @classmethod
+    def receipt_image(cls, value: str | None) -> str | None:
+        return _http_link(value)
+
+
+class ReceiptBatch(Strict):
+    lines: list[ReceiptLine] = Field(min_length=1, max_length=200)
+
+
 class CategoryWrite(Strict):
     name: str | None = Field(default=None, min_length=1, max_length=300)
     parentId: str | None = Field(default=None, max_length=200)

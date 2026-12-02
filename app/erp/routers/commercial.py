@@ -27,6 +27,7 @@ from app.erp.schemas.commands import (
     OrderPatch,
     ProductCreate,
     ProductPatch,
+    ReceiptBatch,
     TitleInput,
 )
 from app.erp.services import category_maintenance as categories
@@ -194,6 +195,37 @@ def list_products(
         ser.product, sort=key, order=direction,
         filters={"search": search, "categoryId": categoryId, "kind": kind, "active": active},
     )
+
+
+@router.get("/products/lookup", summary="Local e saldo de um produto pelo código")
+def lookup_product_by_code(
+    code: str = Query(min_length=1, max_length=100),
+    user: ErpUser = Depends(require("read")),
+    db: Session = Depends(erp_db),
+):
+    row = products.find_by_code(db, cid(), code)
+    if row is None:
+        return {"found": False, "code": code.strip()}
+    return {
+        "found": True,
+        "id": row.external_id,
+        "code": row.code,
+        "name": row.name,
+        "stockLocation": row.stock_location,
+        "externalStock": products.plain_quantity(row.external_stock),
+        "unit": row.unit,
+    }
+
+
+@router.post("/products/receipts", summary="Planilha de recebimento: cadastra ou soma estoque")
+def receive_products(
+    body: ReceiptBatch,
+    user: ErpUser = Depends(require("products:write")),
+    db: Session = Depends(erp_db),
+):
+    items = products.receive_lines(db, user, cid(), body.lines)
+    db.commit()
+    return {"items": items}
 
 
 @router.get("/products/{external_id}", summary="Detalhe do produto")
