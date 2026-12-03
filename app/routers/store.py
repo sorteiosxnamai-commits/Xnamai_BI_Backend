@@ -11,21 +11,22 @@ import urllib.request
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, Query, Response
+from fastapi import APIRouter, HTTPException, Path, Query, Response
 from sqlalchemy import JSON
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base, SessionLocal
+from app.services import store_photos
 
 CATALOG_ORIGIN = "https://xnamai.meuspedidos.com.br"
 LOGIN_URL = f"{CATALOG_ORIGIN}/entrar"
 ACCESS_URL = f"{CATALOG_ORIGIN}/solicitar-acesso"
 _TTL = 300.0
 PAGE_SIZE = 48
-MAX_PAGE = 30
 _MAX_SYNC_PAGES = 300
 _cache: dict[tuple[str, int], tuple[float, list[dict[str, Any]]]] = {}
 _snapshot: list[dict[str, Any]] | None = None
+_public_ids: set[str] = set()
 log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/store", tags=["store"])
@@ -86,21 +87,30 @@ def _normalize(value: str) -> str:
     return "".join(char for char in text if not unicodedata.combining(char))
 
 
-def _parse_products(payload: Any) -> list[dict[str, Any]]:
+def _parse_products(payload: Any, *, include_photo_sources: bool = False) -> list[dict[str, Any]]:
     if not isinstance(payload, list):
         raise ValueError("Unexpected public catalog response")
-    return [trimmed for row in payload if isinstance(row, dict) and (trimmed := trim_product(row))]
+    items = []
+    for row in payload:
+        if not isinstance(row, dict) or not (item := trim_product(row)):
+            continue
+        if include_photo_sources:
+            item["_photos"] = [url for url in row.get("imagens") or [] if isinstance(url, str)]
+        items.append(item)
+    return items
 
 
 def load_store_catalog() -> None:
-    global _snapshot
+    global _snapshot, _public_ids
     with SessionLocal() as db:
         saved = db.get(StoreCatalogSnapshot, 1)
         _snapshot = saved.items if saved is not None else None
+        _public_ids = {item["id"] for item in (_snapshot or [])}
+    store_photos.load_store_photos()
 
 
 async def refresh_store_catalog() -> None:
-    global _snapshot
+    global _snapshot, _public_ids
     products: dict[str, dict[str, Any]] = {}
     async with httpx.AsyncClient(
         timeout=12, headers={"Accept": "application/json", "User-Agent": "XnamaiERP/1.0"}
@@ -112,7 +122,7 @@ async def refresh_store_catalog() -> None:
             )
             response.raise_for_status()
             payload = response.json()
-            items = _parse_products(payload)
+            items = _parse_products(payload, include_photo_sources=True)
             for item in items:
                 products.setdefault(item["id"], item)
             if len(payload) < PAGE_SIZE:
@@ -128,10 +138,16 @@ async def refresh_store_catalog() -> None:
         db.merge(StoreCatalogSnapshot(id=1, items=snapshot))
         db.commit()
     _snapshot = snapshot
+    _public_ids = set(products)
     log.info("Synchronized %s public store products", len(snapshot))
 
 
-def _snapshot_page(query: str, page: int) -> tuple[list[dict[str, Any]], bool]:
+async def refresh_store_photos() -> None:
+    if _snapshot:
+        await store_photos.refresh_store_photos(_snapshot, CATALOG_ORIGIN)
+
+
+def _snapshot_page(query: str, page: int) -> tuple[list[dict[str, Any]], int, int]:
     items = _snapshot or []
     terms = _normalize(query).split()
     if terms:
@@ -141,9 +157,10 @@ def _snapshot_page(query: str, page: int) -> tuple[list[dict[str, Any]], bool]:
             if all(term in label for term in terms):
                 matches.append(item)
         items = matches
+    total_pages = (len(items) + PAGE_SIZE - 1) // PAGE_SIZE
+    page = min(page, max(total_pages, 1))
     offset = (page - 1) * PAGE_SIZE
-    end = offset + PAGE_SIZE
-    return items[offset:end], page < MAX_PAGE and len(items) > end
+    return items[offset:offset + PAGE_SIZE], page, total_pages
 
 
 def _fetch_products(query: str, page: int) -> list[dict[str, Any]]:
@@ -177,16 +194,18 @@ def _fetch_products(query: str, page: int) -> list[dict[str, Any]]:
 def catalog(
     response: Response,
     q: str = Query(default="", max_length=80),
-    page: int = Query(default=1, ge=1, le=MAX_PAGE),
+    page: int = Query(default=1, ge=1, le=_MAX_SYNC_PAGES),
 ):
     query = q.strip()
+    total_pages = None
     unavailable = False
     try:
         if _snapshot is None:
             items = _fetch_products(query, page)
-            has_more = page < MAX_PAGE and len(items) >= PAGE_SIZE
+            has_more = page < _MAX_SYNC_PAGES and len(items) >= PAGE_SIZE
         else:
-            items, has_more = _snapshot_page(query, page)
+            items, page, total_pages = _snapshot_page(query, page)
+            has_more = page < total_pages
     except (OSError, ValueError):
         items = []
         has_more = False
@@ -197,10 +216,33 @@ def catalog(
     return {
         "page": page,
         "query": query,
-        "items": items,
+        "items": [
+            {
+                **{key: value for key, value in item.items() if key != "_photos"},
+                "thumbnail": store_photos.thumbnail_path(item["id"]),
+            }
+            for item in items
+        ],
         "hasMore": has_more,
+        "totalPages": total_pages,
         "loginUrl": LOGIN_URL,
         "accessUrl": ACCESS_URL,
         "catalogUrl": f"{CATALOG_ORIGIN}/",
         "unavailable": unavailable,
     }
+
+
+@router.get("/photos/{product_id}/{version}.webp")
+def photo(
+    product_id: str = Path(pattern=r"^[0-9]{1,80}$"),
+    version: str = Path(pattern=r"^[a-f0-9]{64}$"),
+):
+    if product_id not in _public_ids:
+        raise HTTPException(404)
+    webp = store_photos.read_thumbnail(product_id, version)
+    if webp is None:
+        raise HTTPException(404)
+    return Response(webp, media_type="image/webp", headers={
+        "Cache-Control": "public, max-age=86400, immutable",
+        "Vercel-CDN-Cache-Control": "max-age=86400",
+    })

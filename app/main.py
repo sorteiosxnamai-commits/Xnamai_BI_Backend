@@ -31,7 +31,9 @@ from app.routers.auth import router as auth_router
 from app.routers.crm import router as crm_router
 from app.routers.exports import router as exports_router
 from app.routers.retail import router as retail_router
-from app.routers.store import load_store_catalog, refresh_store_catalog, router as store_router
+from app.routers.store import (
+    load_store_catalog, refresh_store_catalog, refresh_store_photos, router as store_router,
+)
 from app.erp.config import erp_settings
 from app.erp.router import router as erp_router
 from app.schemas.data_quality import DataQualityResponse
@@ -72,6 +74,16 @@ async def lifespan(app):
         minutes=15,
         next_run_time=datetime.now(timezone.utc),
         id="refresh_store_catalog",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
+    scheduler.add_job(
+        refresh_store_photos,
+        "interval",
+        minutes=1,
+        next_run_time=datetime.now(timezone.utc),
+        id="refresh_store_photos",
         replace_existing=True,
         max_instances=1,
         coalesce=True,
