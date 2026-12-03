@@ -8,6 +8,7 @@ from app.database import Base
 from app import models  # noqa: F401
 from app.erp import models as erp_models  # noqa: F401
 from app.erp.db import ErpBase
+from app.routers.store import StoreCatalogSnapshot  # noqa: F401
 
 
 config = context.config

@@ -31,7 +31,7 @@ from app.routers.auth import router as auth_router
 from app.routers.crm import router as crm_router
 from app.routers.exports import router as exports_router
 from app.routers.retail import router as retail_router
-from app.routers.store import router as store_router
+from app.routers.store import load_store_catalog, refresh_store_catalog, router as store_router
 from app.erp.config import erp_settings
 from app.erp.router import router as erp_router
 from app.schemas.data_quality import DataQualityResponse
@@ -65,6 +65,17 @@ _sync_busy = False
 async def lifespan(app):
     Base.metadata.create_all(engine)
     cfg = settings()
+    load_store_catalog()
+    scheduler.add_job(
+        refresh_store_catalog,
+        "interval",
+        minutes=15,
+        next_run_time=datetime.now(timezone.utc),
+        id="refresh_store_catalog",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
     log.info("CORS origins: %s", cfg.origins)
     if not cfg.auth_admin_password:
         log.warning("AUTH_ADMIN_PASSWORD missing: interactive login is disabled")
@@ -131,14 +142,14 @@ async def lifespan(app):
                 coalesce=True,
             )
             log.info("ERP queue drained by the scheduler every 30s")
-        scheduler.start()
         log.info(
             "Scheduler started (orders every %sm, one catalog resource every %sm, adaptor ping every 8m)",
             cfg.sync_orders_minutes,
             cfg.sync_catalog_minutes,
         )
     else:
-        log.warning("Scheduler disabled: MERCOS_ADAPTOR_URL/API_KEY missing")
+        log.warning("Mercos adaptor jobs disabled: MERCOS_ADAPTOR_URL/API_KEY missing")
+    scheduler.start()
     yield
     if scheduler.running:
         scheduler.shutdown(wait=False)

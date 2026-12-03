@@ -3,21 +3,39 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
-import urllib.error
+import unicodedata
 import urllib.parse
 import urllib.request
 from typing import Any
 
-from fastapi import APIRouter, Query
+import httpx
+from fastapi import APIRouter, Query, Response
+from sqlalchemy import JSON
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.database import Base, SessionLocal
 
 CATALOG_ORIGIN = "https://xnamai.meuspedidos.com.br"
 LOGIN_URL = f"{CATALOG_ORIGIN}/entrar"
 ACCESS_URL = f"{CATALOG_ORIGIN}/solicitar-acesso"
 _TTL = 300.0
+PAGE_SIZE = 48
+MAX_PAGE = 30
+_MAX_SYNC_PAGES = 300
 _cache: dict[tuple[str, int], tuple[float, list[dict[str, Any]]]] = {}
+_snapshot: list[dict[str, Any]] | None = None
+log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/store", tags=["store"])
+
+
+class StoreCatalogSnapshot(Base):
+    __tablename__ = "store_catalog_snapshot"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    items: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False)
 
 
 def _text(value: Any) -> str | None:
@@ -63,6 +81,71 @@ def trim_product(item: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _normalize(value: str) -> str:
+    text = unicodedata.normalize("NFKD", value.casefold())
+    return "".join(char for char in text if not unicodedata.combining(char))
+
+
+def _parse_products(payload: Any) -> list[dict[str, Any]]:
+    if not isinstance(payload, list):
+        raise ValueError("Unexpected public catalog response")
+    return [trimmed for row in payload if isinstance(row, dict) and (trimmed := trim_product(row))]
+
+
+def load_store_catalog() -> None:
+    global _snapshot
+    with SessionLocal() as db:
+        saved = db.get(StoreCatalogSnapshot, 1)
+        _snapshot = saved.items if saved is not None else None
+
+
+async def refresh_store_catalog() -> None:
+    global _snapshot
+    products: dict[str, dict[str, Any]] = {}
+    async with httpx.AsyncClient(
+        timeout=12, headers={"Accept": "application/json", "User-Agent": "XnamaiERP/1.0"}
+    ) as client:
+        for page in range(1, _MAX_SYNC_PAGES + 1):
+            response = await client.get(
+                f"{CATALOG_ORIGIN}/api_b2b/v1/produtos",
+                params={"pagina": page} if page > 1 else None,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            items = _parse_products(payload)
+            for item in items:
+                products.setdefault(item["id"], item)
+            if len(payload) < PAGE_SIZE:
+                break
+        else:
+            raise RuntimeError("Public catalog exceeded the synchronization page limit")
+
+    if not products:
+        raise ValueError("Public catalog returned no products")
+
+    snapshot = list(products.values())
+    with SessionLocal() as db:
+        db.merge(StoreCatalogSnapshot(id=1, items=snapshot))
+        db.commit()
+    _snapshot = snapshot
+    log.info("Synchronized %s public store products", len(snapshot))
+
+
+def _snapshot_page(query: str, page: int) -> tuple[list[dict[str, Any]], bool]:
+    items = _snapshot or []
+    terms = _normalize(query).split()
+    if terms:
+        matches = []
+        for item in items:
+            label = _normalize(f"{item['name']} {item['code'] or ''}")
+            if all(term in label for term in terms):
+                matches.append(item)
+        items = matches
+    offset = (page - 1) * PAGE_SIZE
+    end = offset + PAGE_SIZE
+    return items[offset:end], page < MAX_PAGE and len(items) > end
+
+
 def _fetch_products(query: str, page: int) -> list[dict[str, Any]]:
     key = (query, page)
     now = time.monotonic()
@@ -81,30 +164,41 @@ def _fetch_products(query: str, page: int) -> list[dict[str, Any]]:
         url,
         headers={"Accept": "application/json", "User-Agent": "XnamaiERP/1.0"},
     )
-    with urllib.request.urlopen(request, timeout=12) as response:
+    with urllib.request.urlopen(request, timeout=4) as response:
         payload = json.load(response)
-    rows = payload if isinstance(payload, list) else []
-    items = [trimmed for row in rows if isinstance(row, dict) and (trimmed := trim_product(row))]
-    _cache[key] = (now, items)
+    items = _parse_products(payload)
+    if len(_cache) >= 128 and key not in _cache:
+        _cache.pop(next(iter(_cache)), None)
+    _cache[key] = (time.monotonic(), items)
     return items
 
 
 @router.get("/catalog")
 def catalog(
+    response: Response,
     q: str = Query(default="", max_length=80),
-    page: int = Query(default=1, ge=1, le=30),
+    page: int = Query(default=1, ge=1, le=MAX_PAGE),
 ):
     query = q.strip()
+    unavailable = False
     try:
-        items = _fetch_products(query, page)
-        unavailable = False
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+        if _snapshot is None:
+            items = _fetch_products(query, page)
+            has_more = page < MAX_PAGE and len(items) >= PAGE_SIZE
+        else:
+            items, has_more = _snapshot_page(query, page)
+    except (OSError, ValueError):
         items = []
+        has_more = False
         unavailable = True
+    response.headers["Cache-Control"] = "no-store" if unavailable else "public, max-age=30"
+    if not unavailable and not query and page == 1:
+        response.headers["Vercel-CDN-Cache-Control"] = "max-age=300, stale-while-revalidate=1800"
     return {
         "page": page,
         "query": query,
         "items": items,
+        "hasMore": has_more,
         "loginUrl": LOGIN_URL,
         "accessUrl": ACCESS_URL,
         "catalogUrl": f"{CATALOG_ORIGIN}/",
